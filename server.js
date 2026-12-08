@@ -1049,3 +1049,25 @@ async function updateSmartBinAutomatically() {
     );
   }
 }
+// ===============================
+// START SERVER
+// ===============================
+
+async function startServer() {
+  await initDatabase();
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`SERVER BERJALAN DI PORT ${PORT}`);
+
+    // Jalankan simulasi pertama kali
+    updateSmartBinAutomatically();
+
+    // Perbarui data setiap 10 detik
+    setInterval(updateSmartBinAutomatically, 10000);
+  });
+}
+
+startServer().catch((error) => {
+  console.error('SERVER START ERROR:', error);
+  process.exit(1);
+});
