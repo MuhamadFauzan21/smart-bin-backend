@@ -6,16 +6,14 @@ const { Resend } = require('resend');
 
 const app = express();
 
-const PORT = process.env.PORT || 3000;
-
 app.use(cors());
 app.use(express.json());
 
-/*
-========================================
-KONEKSI POSTGRESQL
-========================================
-*/
+const PORT = process.env.PORT || 3000;
+
+// ===============================
+// DATABASE
+// ===============================
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
@@ -24,15 +22,17 @@ const pool = new Pool({
   },
 });
 
+// ===============================
+// RESEND
+// ===============================
+
 const resend = new Resend(
   process.env.RESEND_API_KEY
 );
 
-/*
-========================================
-HASH PASSWORD
-========================================
-*/
+// ===============================
+// PASSWORD HASH
+// ===============================
 
 function hashPassword(password) {
   return crypto
@@ -41,11 +41,20 @@ function hashPassword(password) {
     .digest('hex');
 }
 
-/*
-========================================
-INIT DATABASE
-========================================
-*/
+// ===============================
+// RESET TOKEN HASH
+// ===============================
+
+function hashResetToken(token) {
+  return crypto
+    .createHash('sha256')
+    .update(token)
+    .digest('hex');
+}
+
+// ===============================
+// DATABASE INIT
+// ===============================
 
 async function initDatabase() {
   try {
@@ -54,26 +63,75 @@ async function initDatabase() {
         id UUID PRIMARY KEY,
         email VARCHAR(255) NOT NULL UNIQUE,
         password TEXT NOT NULL
-      );
+      )
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS password_reset_tokens (
+        id UUID PRIMARY KEY,
+        user_id UUID NOT NULL,
+        token_hash TEXT NOT NULL,
+        expires_at TIMESTAMP NOT NULL,
+        used BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS smart_bins (
+        id VARCHAR(50) PRIMARY KEY,
+        fullness NUMERIC(5,2) NOT NULL DEFAULT 0,
+        weight NUMERIC(10,2) NOT NULL DEFAULT 0,
+        status VARCHAR(50) NOT NULL DEFAULT 'Normal'
+      )
     `);
 
     console.log('DATABASE SIAP');
+
   } catch (error) {
     console.error(
       'DATABASE INIT ERROR:',
-      error.message
+      error
     );
   }
 }
 
-/*
-========================================
-REGISTER
-========================================
-*/
+// ===============================
+// TEST DATABASE
+// ===============================
+
+app.get('/api/test-db', async (req, res) => {
+  try {
+    const result = await pool.query(
+      'SELECT NOW()'
+    );
+
+    res.json({
+      success: true,
+      time: result.rows[0].now,
+    });
+
+  } catch (error) {
+
+    console.error(
+      'TEST DB ERROR:',
+      error
+    );
+
+    res.status(500).json({
+      success: false,
+      message: 'Database error.',
+    });
+  }
+});
+
+// ===============================
+// REGISTER
+// ===============================
 
 app.post('/api/auth/register', async (req, res) => {
   try {
+
     const {
       email,
       password,
@@ -81,49 +139,50 @@ app.post('/api/auth/register', async (req, res) => {
 
     if (!email || !password) {
       return res.status(400).json({
-        success: false,
-        message: 'Email dan password harus diisi.',
+        message:
+          'Email dan password wajib diisi.',
       });
     }
 
-    const cleanEmail =
+    const normalizedEmail =
       email.trim().toLowerCase();
 
-    if (!cleanEmail.includes('@')) {
+    if (!normalizedEmail.includes('@')) {
       return res.status(400).json({
-        success: false,
-        message: 'Email tidak valid.',
+        message:
+          'Email tidak valid.',
       });
     }
 
     if (password.length < 5) {
       return res.status(400).json({
-        success: false,
-        message: 'Password minimal 5 karakter.',
+        message:
+          'Password minimal 5 karakter.',
       });
     }
 
-    const existingUser = await pool.query(
-      `
-      SELECT id
-      FROM users
-      WHERE LOWER(email) = LOWER($1)
-      `,
-      [cleanEmail]
-    );
+    const existingUser =
+      await pool.query(
+        `
+        SELECT id
+        FROM users
+        WHERE LOWER(email) = LOWER($1)
+        `,
+        [normalizedEmail]
+      );
 
     if (existingUser.rows.length > 0) {
       return res.status(409).json({
-        success: false,
-        message: 'Email sudah terdaftar.',
+        message:
+          'Email sudah terdaftar.',
       });
     }
 
-    const userId =
-      crypto.randomUUID();
-
-    const passwordHash =
+    const hashedPassword =
       hashPassword(password);
+
+    const id =
+      crypto.randomUUID();
 
     await pool.query(
       `
@@ -135,47 +194,38 @@ app.post('/api/auth/register', async (req, res) => {
       VALUES ($1, $2, $3)
       `,
       [
-        userId,
-        cleanEmail,
-        passwordHash,
+        id,
+        normalizedEmail,
+        hashedPassword,
       ]
     );
 
-    console.log(
-      'USER BERHASIL DIBUAT:',
-      cleanEmail
-    );
-
-    return res.status(201).json({
-      success: true,
-      message: 'Akun berhasil dibuat.',
-      user: {
-        id: userId,
-        email: cleanEmail,
-      },
+    res.status(201).json({
+      message:
+        'Akun berhasil dibuat.',
     });
 
   } catch (error) {
+
     console.error(
       'REGISTER ERROR:',
-      error.message
+      error
     );
 
-    return res.status(500).json({
-      success: false,
-      message: 'Terjadi kesalahan pada server.',
+    res.status(500).json({
+      message:
+        'Gagal membuat akun.',
     });
   }
 });
 
-/*
-========================================
-LOGIN
-========================================
-*/
+// ===============================
+// LOGIN
+// ===============================
 
 app.post('/api/auth/login', async (req, res) => {
   try {
+
     const {
       email,
       password,
@@ -183,50 +233,46 @@ app.post('/api/auth/login', async (req, res) => {
 
     if (!email || !password) {
       return res.status(400).json({
-        success: false,
-        message: 'Email dan password harus diisi.',
+        message:
+          'Email dan password wajib diisi.',
       });
     }
 
-    const cleanEmail =
+    const normalizedEmail =
       email.trim().toLowerCase();
 
-    const result = await pool.query(
-      `
-      SELECT id, email, password
-      FROM users
-      WHERE LOWER(email) = LOWER($1)
-      `,
-      [cleanEmail]
-    );
+    const result =
+      await pool.query(
+        `
+        SELECT *
+        FROM users
+        WHERE LOWER(email) = LOWER($1)
+        `,
+        [normalizedEmail]
+      );
 
     if (result.rows.length === 0) {
       return res.status(401).json({
-        success: false,
-        message: 'Email atau password salah.',
+        message:
+          'Email atau password salah.',
       });
     }
 
     const user = result.rows[0];
 
-    const passwordHash =
+    const hashedPassword =
       hashPassword(password);
 
-    if (passwordHash !== user.password) {
+    if (hashedPassword !== user.password) {
       return res.status(401).json({
-        success: false,
-        message: 'Email atau password salah.',
+        message:
+          'Email atau password salah.',
       });
     }
 
-    console.log(
-      'LOGIN BERHASIL:',
-      user.email
-    );
-
-    return res.json({
-      success: true,
-      message: 'Login berhasil.',
+    res.status(200).json({
+      message:
+        'Login berhasil.',
       user: {
         id: user.id,
         email: user.email,
@@ -234,348 +280,677 @@ app.post('/api/auth/login', async (req, res) => {
     });
 
   } catch (error) {
+
     console.error(
       'LOGIN ERROR:',
-      error.message
-    );
-
-    return res.status(500).json({
-      success: false,
-      message: 'Terjadi kesalahan pada server.',
-    });
-  }
-});
-
-/*
-========================================
-CHANGE PASSWORD
-========================================
-*/
-
-app.post('/api/auth/change-password', async (req, res) => {
-  try {
-    const {
-      email,
-      oldPassword,
-      newPassword,
-    } = req.body;
-
-    if (
-      !email ||
-      !oldPassword ||
-      !newPassword
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: 'Data password belum lengkap.',
-      });
-    }
-
-    if (newPassword.length < 5) {
-      return res.status(400).json({
-        success: false,
-        message: 'Password baru minimal 5 karakter.',
-      });
-    }
-
-    const cleanEmail =
-      email.trim().toLowerCase();
-
-    const result = await pool.query(
-      `
-      SELECT id, email, password
-      FROM users
-      WHERE LOWER(email) = LOWER($1)
-      `,
-      [cleanEmail]
-    );
-
-    if (result.rows.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: 'Akun tidak ditemukan.',
-      });
-    }
-
-    const user = result.rows[0];
-
-    const oldPasswordHash =
-      hashPassword(oldPassword);
-
-    if (oldPasswordHash !== user.password) {
-      return res.status(401).json({
-        success: false,
-        message: 'Password lama salah.',
-      });
-    }
-
-    const newPasswordHash =
-      hashPassword(newPassword);
-
-    await pool.query(
-      `
-      UPDATE users
-      SET password = $1
-      WHERE id = $2
-      `,
-      [
-        newPasswordHash,
-        user.id,
-      ]
-    );
-
-    console.log(
-      'PASSWORD BERHASIL DIUBAH:',
-      user.email
-    );
-
-    return res.json({
-      success: true,
-      message: 'Password berhasil diubah.',
-    });
-
-  } catch (error) {
-    console.error(
-      'CHANGE PASSWORD ERROR:',
-      error.message
-    );
-
-    return res.status(500).json({
-      success: false,
-      message: 'Terjadi kesalahan pada server.',
-    });
-  }
-});
-
-/*
-========================================
-FORGOT PASSWORD
-========================================
-*/
-
-app.post('/api/auth/forgot-password', async (req, res) => {
-  try {
-    const { email } = req.body;
-
-    if (!email) {
-      return res.status(400).json({
-        success: false,
-        message: 'Email harus diisi.',
-      });
-    }
-
-    const cleanEmail =
-      email.trim().toLowerCase();
-
-    const result = await pool.query(
-      `
-      SELECT id, email
-      FROM users
-      WHERE LOWER(email) = LOWER($1)
-      `,
-      [cleanEmail]
-    );
-
-    if (result.rows.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: 'Email tidak terdaftar.',
-      });
-    }
-
-    /*
-    ========================================
-    KIRIM EMAIL RESET PASSWORD
-    ========================================
-    */
-
-    const { data, error } = await resend.emails.send({
-      from: 'Smart Bin <onboarding@resend.dev>',
-      to: [cleanEmail],
-      subject: 'Reset Password Smart Bin',
-      html: `
-        <div style="font-family: Arial, sans-serif;">
-          <h2>Reset Password Smart Bin</h2>
-
-          <p>
-            Kami menerima permintaan untuk mereset
-            password akun Smart Bin kamu.
-          </p>
-
-          <p>
-            Untuk melanjutkan proses reset password,
-            silakan gunakan fitur reset password
-            pada aplikasi Smart Bin.
-          </p>
-
-          <p>
-            Jika kamu tidak melakukan permintaan ini,
-            abaikan email ini.
-          </p>
-
-          <br>
-
-          <p>
-            Terima kasih,<br>
-            <strong>Smart Bin</strong>
-          </p>
-        </div>
-      `,
-    });
-
-    if (error) {
-      console.error(
-        'RESEND EMAIL ERROR:',
-        error
-      );
-
-      return res.status(500).json({
-        success: false,
-        message: 'Email reset password gagal dikirim.',
-      });
-    }
-
-    console.log(
-      'EMAIL RESET PASSWORD BERHASIL DIKIRIM:',
-      cleanEmail
-    );
-
-    console.log(
-      'RESEND EMAIL ID:',
-      data?.id
-    );
-
-    return res.json({
-      success: true,
-      message: 'Email reset password berhasil dikirim.',
-    });
-
-  } catch (error) {
-    console.error(
-      'DATABASE INIT ERROR:',
       error
     );
 
-    return res.status(500).json({
-      success: false,
-      message: 'Terjadi kesalahan pada server.',
+    res.status(500).json({
+      message:
+        'Gagal melakukan login.',
     });
   }
 });
 
-/*
-========================================
-SMART BIN
-========================================
-*/
+// ===============================
+// CHANGE PASSWORD
+// ===============================
 
-app.get('/api/smartbin', async (req, res) => {
-  try {
-    const result = await pool.query(`
-      SELECT *
-      FROM smart_bins
-      ORDER BY created_at DESC
+app.post(
+  '/api/auth/change-password',
+  async (req, res) => {
+
+    try {
+
+      const {
+        email,
+        oldPassword,
+        newPassword,
+      } = req.body;
+
+      if (
+        !email ||
+        !oldPassword ||
+        !newPassword
+      ) {
+        return res.status(400).json({
+          message:
+            'Data wajib diisi lengkap.',
+        });
+      }
+
+      if (newPassword.length < 5) {
+        return res.status(400).json({
+          message:
+            'Password baru minimal 5 karakter.',
+        });
+      }
+
+      const normalizedEmail =
+        email.trim().toLowerCase();
+
+      const result =
+        await pool.query(
+          `
+          SELECT *
+          FROM users
+          WHERE LOWER(email) = LOWER($1)
+          `,
+          [normalizedEmail]
+        );
+
+      if (result.rows.length === 0) {
+        return res.status(404).json({
+          message:
+            'Pengguna tidak ditemukan.',
+        });
+      }
+
+      const user = result.rows[0];
+
+      const oldHash =
+        hashPassword(oldPassword);
+
+      if (oldHash !== user.password) {
+        return res.status(401).json({
+          message:
+            'Password lama salah.',
+        });
+      }
+
+      const newHash =
+        hashPassword(newPassword);
+
+      await pool.query(
+        `
+        UPDATE users
+        SET password = $1
+        WHERE id = $2
+        `,
+        [
+          newHash,
+          user.id,
+        ]
+      );
+
+      res.status(200).json({
+        message:
+          'Password berhasil diubah.',
+      });
+
+    } catch (error) {
+
+      console.error(
+        'CHANGE PASSWORD ERROR:',
+        error
+      );
+
+      res.status(500).json({
+        message:
+          'Gagal mengubah password.',
+      });
+    }
+  }
+);
+
+// ===============================
+// FORGOT PASSWORD
+// ===============================
+
+app.post(
+  '/api/auth/forgot-password',
+  async (req, res) => {
+
+    try {
+
+      const { email } = req.body;
+
+      if (!email) {
+        return res.status(400).json({
+          message:
+            'Email wajib diisi.',
+        });
+      }
+
+      const normalizedEmail =
+        email.trim().toLowerCase();
+
+      const result =
+        await pool.query(
+          `
+          SELECT *
+          FROM users
+          WHERE LOWER(email) = LOWER($1)
+          `,
+          [normalizedEmail]
+        );
+
+      if (result.rows.length === 0) {
+        return res.status(404).json({
+          message:
+            'Email tidak ditemukan.',
+        });
+      }
+
+      const user = result.rows[0];
+
+      await pool.query(
+        `
+        UPDATE password_reset_tokens
+        SET used = TRUE
+        WHERE user_id = $1
+        AND used = FALSE
+        `,
+        [user.id]
+      );
+
+      const rawToken =
+        crypto.randomBytes(32).toString('hex');
+
+      const tokenHash =
+        hashResetToken(rawToken);
+
+      const expiresAt =
+        new Date(
+          Date.now() + 15 * 60 * 1000
+        );
+
+      await pool.query(
+        `
+        INSERT INTO password_reset_tokens (
+          id,
+          user_id,
+          token_hash,
+          expires_at
+        )
+        VALUES ($1, $2, $3, $4)
+        `,
+        [
+          crypto.randomUUID(),
+          user.id,
+          tokenHash,
+          expiresAt,
+        ]
+      );
+
+      const backendUrl =
+        process.env.BACKEND_URL ||
+        'https://smart-bin-backend-production-2a34.up.railway.app';
+
+      const resetLink =
+        `${backendUrl}/reset-password?token=${rawToken}`;
+
+      try {
+
+        await resend.emails.send({
+          from:
+            'Smart Bin <onboarding@resend.dev>',
+
+          to: [
+            normalizedEmail,
+          ],
+
+          subject:
+            'Reset Password Smart Bin',
+
+          html: `
+            <div style="font-family: Arial, sans-serif;">
+              <h2>Reset Password Smart Bin</h2>
+
+              <p>
+                Silakan klik tombol berikut
+                untuk membuat password baru.
+              </p>
+
+              <p>
+                <a
+                  href="${resetLink}"
+                  style="
+                    display:inline-block;
+                    padding:12px 20px;
+                    background:#176B4D;
+                    color:white;
+                    text-decoration:none;
+                    border-radius:8px;
+                  "
+                >
+                  Reset Password
+                </a>
+              </p>
+
+              <p>
+                Link ini berlaku selama
+                15 menit.
+              </p>
+            </div>
+          `,
+        });
+
+      } catch (emailError) {
+
+        console.error(
+          'EMAIL SEND ERROR:',
+          emailError
+        );
+
+        await pool.query(
+          `
+          DELETE FROM password_reset_tokens
+          WHERE token_hash = $1
+          `,
+          [tokenHash]
+        );
+
+        return res.status(500).json({
+          message:
+            'Gagal mengirim email reset password.',
+        });
+      }
+
+      res.status(200).json({
+        message:
+          'Link reset password telah dikirim ke email.',
+      });
+
+    } catch (error) {
+
+      console.error(
+        'FORGOT PASSWORD ERROR:',
+        error
+      );
+
+      res.status(500).json({
+        message:
+          'Gagal memproses reset password.',
+      });
+    }
+  }
+);
+
+// ===============================
+// RESET PASSWORD
+// ===============================
+
+app.post(
+  '/api/auth/reset-password',
+  async (req, res) => {
+
+    try {
+
+      const {
+        token,
+        newPassword,
+      } = req.body;
+
+      if (!token || !newPassword) {
+        return res.status(400).json({
+          message:
+            'Token dan password baru wajib diisi.',
+        });
+      }
+
+      if (newPassword.length < 5) {
+        return res.status(400).json({
+          message:
+            'Password minimal 5 karakter.',
+        });
+      }
+
+      const tokenHash =
+        hashResetToken(token);
+
+      const result =
+        await pool.query(
+          `
+          SELECT *
+          FROM password_reset_tokens
+          WHERE token_hash = $1
+          AND used = FALSE
+          AND expires_at > NOW()
+          `,
+          [tokenHash]
+        );
+
+      if (result.rows.length === 0) {
+        return res.status(400).json({
+          message:
+            'Token tidak valid atau sudah kedaluwarsa.',
+        });
+      }
+
+      const resetToken =
+        result.rows[0];
+
+      const newHash =
+        hashPassword(newPassword);
+
+      await pool.query(
+        `
+        UPDATE users
+        SET password = $1
+        WHERE id = $2
+        `,
+        [
+          newHash,
+          resetToken.user_id,
+        ]
+      );
+
+      await pool.query(
+        `
+        UPDATE password_reset_tokens
+        SET used = TRUE
+        WHERE id = $1
+        `,
+        [resetToken.id]
+      );
+
+      res.status(200).json({
+        message:
+          'Password berhasil direset.',
+      });
+
+    } catch (error) {
+
+      console.error(
+        'RESET PASSWORD ERROR:',
+        error
+      );
+
+      res.status(500).json({
+        message:
+          'Gagal mereset password.',
+      });
+    }
+  }
+);
+
+// ===============================
+// RESET PASSWORD PAGE
+// ===============================
+
+app.get(
+  '/reset-password',
+  (req, res) => {
+
+    const token =
+      req.query.token || '';
+
+    res.send(`
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <meta charset="UTF-8">
+        <meta name="viewport"
+          content="width=device-width,
+          initial-scale=1.0">
+
+        <title>
+          Reset Password Smart Bin
+        </title>
+      </head>
+
+      <body
+        style="
+          font-family: Arial;
+          max-width: 420px;
+          margin: 60px auto;
+          padding: 20px;
+        "
+      >
+
+        <h2>
+          Reset Password Smart Bin
+        </h2>
+
+        <form id="resetForm">
+
+          <input
+            id="password"
+            type="password"
+            placeholder="Password baru"
+            required
+            minlength="5"
+            style="
+              width:100%;
+              padding:12px;
+              margin:10px 0;
+              box-sizing:border-box;
+            "
+          />
+
+          <button
+            type="submit"
+            style="
+              width:100%;
+              padding:12px;
+              background:#176B4D;
+              color:white;
+              border:none;
+              border-radius:8px;
+            "
+          >
+            Reset Password
+          </button>
+
+        </form>
+
+        <p id="message"></p>
+
+        <script>
+
+          const token =
+            ${JSON.stringify(token)};
+
+          document
+            .getElementById('resetForm')
+            .addEventListener(
+              'submit',
+              async function(event) {
+
+                event.preventDefault();
+
+                const password =
+                  document.getElementById(
+                    'password'
+                  ).value;
+
+                const response =
+                  await fetch(
+                    '/api/auth/reset-password',
+                    {
+                      method: 'POST',
+
+                      headers: {
+                        'Content-Type':
+                          'application/json'
+                      },
+
+                      body: JSON.stringify({
+                        token: token,
+                        newPassword: password
+                      })
+                    }
+                  );
+
+                const data =
+                  await response.json();
+
+                document.getElementById(
+                  'message'
+                ).textContent =
+                  data.message;
+              }
+            );
+
+        </script>
+
+      </body>
+      </html>
     `);
-
-    return res.json({
-      success: true,
-      data: result.rows,
-    });
-
-  } catch (error) {
-    console.error(
-      'GET SMART BIN ERROR:',
-      error.message
-    );
-
-    return res.status(500).json({
-      success: false,
-      message: 'Gagal mengambil data Smart Bin.',
-    });
   }
-});
+);
 
-app.post('/api/smartbin', async (req, res) => {
+// ===============================
+// GET SMART BIN
+// ===============================
+
+app.get(
+  '/api/smart-bin',
+  async (req, res) => {
+
+    try {
+
+      const result =
+        await pool.query(`
+          SELECT *
+          FROM smart_bins
+          ORDER BY id
+        `);
+
+      res.json(result.rows);
+
+    } catch (error) {
+
+      console.error(
+        'SMART BIN ERROR:',
+        error
+      );
+
+      res.status(500).json({
+        message:
+          'Gagal mengambil data Smart Bin.',
+      });
+    }
+  }
+);
+
+// ===============================
+// POST SMART BIN
+// ===============================
+
+
+app.post('/api/smart-bin', async (req, res) => {
   try {
     const {
+      id,
       bin_id,
       fullness,
       weight,
       status,
     } = req.body;
 
-    const result = await pool.query(
+    // Mendukung format ID baru dan lama
+    const smartBinId = id || bin_id;
+
+    if (
+      !smartBinId ||
+      fullness === undefined ||
+      weight === undefined ||
+      !status
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Data Smart Bin tidak lengkap.',
+      });
+    }
+
+    await pool.query(
       `
-      INSERT INTO smart_bins (
-        bin_id,
-        fullness,
-        weight,
-        status
-      )
-      VALUES ($1, $2, $3, $4)
-      RETURNING *
+        INSERT INTO smart_bins (
+          id,
+          fullness,
+          weight,
+          status
+        )
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT (id)
+        DO UPDATE SET
+          fullness = EXCLUDED.fullness,
+          weight = EXCLUDED.weight,
+          status = EXCLUDED.status
       `,
-      [
-        bin_id,
+      [smartBinId, fullness, weight, status]
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: 'Data Smart Bin berhasil diperbarui.',
+      data: {
+        id: smartBinId,
+        bin_id: smartBinId,
         fullness,
         weight,
         status,
-      ]
-    );
-
-    return res.status(201).json({
-      success: true,
-      data: result.rows[0],
+      },
     });
 
   } catch (error) {
-    console.error(
-      'POST SMART BIN ERROR:',
-      error.message
-    );
+    console.error('SMART BIN POST ERROR:', error);
 
     return res.status(500).json({
       success: false,
-      message: 'Gagal menyimpan data Smart Bin.',
+      message: 'Gagal memperbarui data Smart Bin.',
     });
   }
 });
 
-/*
-========================================
-SIMULATOR
-========================================
-*/
+
+
+// ===============================
+// LEGACY SIMULATOR ENDPOINT
+// ===============================
 
 app.post('/api/simulator', async (req, res) => {
   try {
     const {
       bin_id,
+      id,
       fullness,
       weight,
       status,
     } = req.body;
 
-    console.log(
-      'SIMULATOR DATA:',
-      {
-        bin_id,
-        fullness,
-        weight,
-        status,
-      }
+    const smartBinId = bin_id || id;
+
+    if (
+      !smartBinId ||
+      fullness === undefined ||
+      weight === undefined ||
+      !status
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Data Smart Bin tidak lengkap.',
+      });
+    }
+
+    await pool.query(
+      `
+        INSERT INTO smart_bins (
+          id,
+          fullness,
+          weight,
+          status
+        )
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT (id)
+        DO UPDATE SET
+          fullness = EXCLUDED.fullness,
+          weight = EXCLUDED.weight,
+          status = EXCLUDED.status
+      `,
+      [smartBinId, fullness, weight, status]
     );
 
-    return res.json({
+    return res.status(200).json({
       success: true,
       message: 'Data simulator diterima.',
     });
 
   } catch (error) {
-    console.error(
-      'SIMULATOR ERROR:',
-      error.message
-    );
+    console.error('SIMULATOR ERROR:', error);
 
     return res.status(500).json({
       success: false,
@@ -584,23 +959,93 @@ app.post('/api/simulator', async (req, res) => {
   }
 });
 
-/*
-========================================
-START SERVER
-========================================
-*/
+// ===============================
+// AUTO UPDATE SMART BIN
+// ===============================
 
-initDatabase()
-  .then(() => {
-    app.listen(PORT, () => {
-      console.log(
-        `SERVER BERJALAN DI PORT ${PORT}`
-      );
-    });
-  })
-  .catch((error) => {
-    console.error(
-      'SERVER GAGAL DIJALANKAN:',
-      error.message
+// Simulasi SB001
+let simulatedSB001Fullness = 0;
+
+// Simulasi SB002
+let simulatedSB002Fullness = 60;
+
+// Menentukan status berdasarkan tingkat kepenuhan
+function getSimulatedStatus(fullness) {
+  if (fullness >= 100) {
+    return 'Penuh';
+  }
+
+  if (fullness >= 75) {
+    return 'Dapat Diangkut';
+  }
+
+  return 'Normal';
+}
+
+// Menyimpan data simulasi berdasarkan ID Smart Bin
+async function saveSimulatedSmartBin(id, fullness) {
+  const weight = Number((fullness / 10).toFixed(2));
+  const status = getSimulatedStatus(fullness);
+
+  await pool.query(
+    `
+      INSERT INTO smart_bins (
+        id,
+        fullness,
+        weight,
+        status
+      )
+      VALUES ($1, $2, $3, $4)
+
+      ON CONFLICT (id)
+      DO UPDATE SET
+        fullness = EXCLUDED.fullness,
+        weight = EXCLUDED.weight,
+        status = EXCLUDED.status
+    `,
+    [id, fullness, weight, status]
+  );
+}
+
+// Memperbarui kedua Smart Bin
+async function updateSmartBinAutomatically() {
+  try {
+    // Pembaruan SB001
+    simulatedSB001Fullness =
+      simulatedSB001Fullness >= 100
+        ? 5
+        : Math.min(simulatedSB001Fullness + 5, 100);
+
+    // Pembaruan SB002
+    simulatedSB002Fullness =
+      simulatedSB002Fullness >= 100
+        ? 30
+        : Math.min(simulatedSB002Fullness + 3, 100);
+
+    // Simpan SB001
+    await saveSimulatedSmartBin(
+      'SB001',
+      simulatedSB001Fullness
     );
-  });
+
+    // Simpan SB002
+    await saveSimulatedSmartBin(
+      'SB002',
+      simulatedSB002Fullness
+    );
+
+    console.log(
+      `[AUTO UPDATE] SB001: ${simulatedSB001Fullness}%`
+    );
+
+    console.log(
+      `[AUTO UPDATE] SB002: ${simulatedSB002Fullness}%`
+    );
+
+  } catch (error) {
+    console.error(
+      'AUTO UPDATE ERROR:',
+      error
+    );
+  }
+}
