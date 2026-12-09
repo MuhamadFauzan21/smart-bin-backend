@@ -86,6 +86,24 @@ async function initDatabase() {
       )
     `);
 
+        // Tabel riwayat perubahan Smart Bin
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS smart_bin_history (
+        id BIGSERIAL PRIMARY KEY,
+        bin_id VARCHAR(50) NOT NULL REFERENCES smart_bins(id),
+        fullness NUMERIC(5,2) NOT NULL,
+        weight NUMERIC(10,2) NOT NULL,
+        status VARCHAR(50) NOT NULL,
+        recorded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
+    // Index untuk mempercepat pengambilan riwayat
+    await pool.query(`
+      CREATE INDEX IF NOT EXISTS idx_smart_bin_history_bin_time
+      ON smart_bin_history (bin_id, recorded_at DESC)
+    `);
+
     console.log('DATABASE SIAP');
 
   } catch (error) {
@@ -826,6 +844,53 @@ app.get(
   }
 );
 
+
+// ===============================
+// GET RIWAYAT SMART BIN
+// ===============================
+
+app.get('/api/smart-bin/:id/history', async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    // Membatasi jumlah riwayat yang diambil
+    const requestedLimit = parseInt(req.query.limit, 10) || 100;
+    const limit = Math.min(Math.max(requestedLimit, 1), 500);
+
+    const result = await pool.query(
+      `
+        SELECT *
+        FROM (
+          SELECT
+            id,
+            bin_id,
+            fullness,
+            weight,
+            status,
+            recorded_at
+          FROM smart_bin_history
+          WHERE bin_id = $1
+          ORDER BY recorded_at DESC, id DESC
+          LIMIT $2
+        ) AS history
+        ORDER BY recorded_at ASC, id ASC
+      `,
+      [id, limit]
+    );
+
+    return res.status(200).json(result.rows);
+
+  } catch (error) {
+    console.error('SMART BIN HISTORY ERROR:', error);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Gagal mengambil riwayat Smart Bin.',
+    });
+  }
+});
+
+
 // ===============================
 // POST SMART BIN
 // ===============================
@@ -982,11 +1047,13 @@ function getSimulatedStatus(fullness) {
   return 'Normal';
 }
 
+
 // Menyimpan data simulasi berdasarkan ID Smart Bin
 async function saveSimulatedSmartBin(id, fullness) {
   const weight = Number((fullness / 10).toFixed(2));
   const status = getSimulatedStatus(fullness);
 
+  // 1. Simpan atau perbarui data terbaru Smart Bin
   await pool.query(
     `
       INSERT INTO smart_bins (
@@ -1005,7 +1072,22 @@ async function saveSimulatedSmartBin(id, fullness) {
     `,
     [id, fullness, weight, status]
   );
+
+  // 2. Simpan riwayat setiap pembaruan data
+  await pool.query(
+    `
+      INSERT INTO smart_bin_history (
+        bin_id,
+        fullness,
+        weight,
+        status
+      )
+      VALUES ($1, $2, $3, $4)
+    `,
+    [id, fullness, weight, status]
+  );
 }
+
 
 // Memperbarui kedua Smart Bin
 async function updateSmartBinAutomatically() {
